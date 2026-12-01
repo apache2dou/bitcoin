@@ -856,12 +856,14 @@ template uint32_t rho_affine_FW<2>(RhoState* rs);
 template uint32_t rho_affine_FW<4>(RhoState* rs);
 template uint32_t rho_affine_FW<8>(RhoState* rs);
 template uint32_t rho_affine_FW<16>(RhoState* rs);
+template uint32_t rho_affine_FW<24>(RhoState* rs);
 template uint32_t rho_affine_FW<32>(RhoState* rs);
 template void rho_affine_flush<1>(RhoState* rs);
 template void rho_affine_flush<2>(RhoState* rs);
 template void rho_affine_flush<4>(RhoState* rs);
 template void rho_affine_flush<8>(RhoState* rs);
 template void rho_affine_flush<16>(RhoState* rs);
+template void rho_affine_flush<24>(RhoState* rs);
 template void rho_affine_flush<32>(RhoState* rs);
 
 namespace {
@@ -895,11 +897,15 @@ void bench_rho_walkers(uint64_t steps)
 
 }  // namespace
 
-// 扫描每个线程 1/8/16/32 个 walker 的吞吐, 用来选 common.h 里的 RHO_WALKERS。
+// 扫描每个线程 1/8/16/24/32 个 walker 的吞吐, 用来选 common.h 里的 RHO_WALKERS。
 // (早期还扫过 2 和 4 两档; 那两档的数字在选定 8 之后就没再用过, 已从跑批里去掉 ——
 //  要复现直接加回 bench_rho_walkers<2>/<4> 即可, 函数本身是模板。)
 // 总点数固定 (800000), 与 cuda.cu 的 perf_test_cpu (同样 800000 点) 同口径,
 // 可直接对比。
+//
+// W=24 是 2026-12-01 为对齐 GPU 生产档 (RHO_GPU_WALKERS = 24) 加的:
+// 800000/24 = 33333.3, 取整后是 799,992 点 (差 8 点, 0.001%, 不影响对比)。
+//
 // 最后一档 W=1 再跑一次作为漂移对照: 同一进程内的首尾两个 W=1 读数应该很接近。
 void perf_test_rho_affine_walkers()
 {
@@ -908,6 +914,7 @@ void perf_test_rho_affine_walkers()
     bench_rho_walkers<1>(kTotal / 1);
     bench_rho_walkers<8>(kTotal / 8);
     bench_rho_walkers<16>(kTotal / 16);
+    bench_rho_walkers<24>(kTotal / 24);
     bench_rho_walkers<32>(kTotal / 32);
     bench_rho_walkers<1>(kTotal / 1);
 }
@@ -977,10 +984,12 @@ void validate_rho_affine()
 
     // 同线程多 walker 的对拍: W 个 walker 交错推进 vs 库公开 API 逐点推进。
     // 步数取得短, 但上千步已经足够暴露批量求逆的任何下标错位。
+    // W=24 是后加的档位 (对齐 GPU 生产档), 一并自检, 免得只测了 4/32 两头。
     bool batch_ok = true;
     batch_ok &= rho_affine_batch_selfcheck<4>(1000);
+    batch_ok &= rho_affine_batch_selfcheck<24>(1000);
     batch_ok &= rho_affine_batch_selfcheck<32>(1000);
-    std::cout << "rho-affine batch selfcheck (W=4/32 vs lib public API): "
+    std::cout << "rho-affine batch selfcheck (W=4/24/32 vs lib public API): "
               << (batch_ok ? "PASS" : "FAIL") << std::endl;
     if (!batch_ok) exit(EXIT_FAILURE);
 
