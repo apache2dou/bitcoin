@@ -921,7 +921,15 @@ static_assert(sizeof(RhoPoint_dev) % 16 == 0, "array stride must be 16B or only 
 // 设备全局内存存储 adds_pub_dev
 __device__ RhoPoint_dev adds_pub_dev[256];
 
-constexpr size_t dp_buffer_size = 110; // DP 缓冲区大小
+// 两条路共用的缓冲口径 (2026-12-02 统一; 此前 edge 另有一套常量):
+//   容量  dp_buffer_size  (110) —— 生产路的 DP 缓冲、edge 路的边缓冲与起点池都按它分配
+//   写限  dp_buffer_limit (100) —— 一轮最多收这么多条, 到达就置 break_flag
+// 差的那 10 档是**断流窗口**余量: break_flag 置起后各线程还要走到下一个
+// RHO_POLL_BATCHES (2^12 批) 检查点才散场, 这段里冒出来的命中就落在这 10 档里。
+// 窗口期望: 生产路 3 x states x 2^12 / 2^40 = 0.003 条, edge 路 states x 2^12 / 2^32
+// = 0.27 条 (W=24) —— 都远小于 1, 10 档绰绰有余。
+constexpr size_t dp_buffer_size = 110;
+constexpr unsigned int dp_buffer_limit = (unsigned int)(dp_buffer_size - 10);   // = 100
 
 // ---------------------------------------------------------------------------
 // 内核的两级"返回点" (单位: 批; 一批 = 每条 walker 走一步, 见 fun_add_w)
@@ -938,8 +946,9 @@ constexpr size_t dp_buffer_size = 110; // DP 缓冲区大小
 //
 // 降下来在**正确性**上是单向变好 (断流窗口短了 64 倍, 越界概率只降不升):
 //   edge 路 32 位边  λ = states x P / 2^32
-//        P=2^18: 376,832 x 262,144 / 2^32 = 23.0 条  (这就是 edge_window_slack 的由来)
-//        P=2^12: 376,832 x   4,096 / 2^32 =  0.36 条
+//        P=2^18: 376,832 x 262,144 / 2^32 = 23.0 条  (旧档位, 当时为此把池子加大)
+//        P=2^12: 376,832 (W=32) x 4,096 / 2^32 = 0.36 条
+//                282,624 (W=24) x 4,096 / 2^32 = 0.27 条   ← 现役档位
 //   生产路 40 位     λ = states x 3 x P / 2^40
 //        P=2^18: 282,624 x 3 x 262,144 / 2^40 = 0.20 条   (余量 20 档)
 //        P=2^12: 282,624 x 3 x   4,096 / 2^40 = 0.003 条
@@ -1251,19 +1260,33 @@ __constant__ RhoPoint_dev RhoStates_reserve[dp_buffer_size];
 //     RhoState2.txt 现有 188,416 条 < 282,624 => 首轮要补 94,208 个点 (一次性)
 constexpr int RHO_GPU_WALKERS = 24;
 
-// 起点漫游 (32 位判据, dp32_edge_play) 的每线程 walker 数 —— 与生产路**分开定档**。
-// 它的产出率是"整卡吞吐 / 2^32", 只看总吞吐这一列, 所以和生产路一样往大取:
-//   W=4 399.7M  ->  W=8 539.1M  ->  W=16 665.7M  ->  W=32 745.7M pts/s
-// 即 W=32 比 W=4 快 1.87 倍, 边产出率同比例 (0.093 -> 0.174 边/秒)。
+// 起点漫游 (32 位判据, dp32_edge_play) 的每线程 walker 数 —— 与生产路**分开定档**,
+// 而且定档的判据与生产路**相反**。
 //
-// ⚠ 但它被**断流窗口**卡住, 不能只改这一个数: 每轮上限是 edge_max_edges = 90 条边,
-//   而 break_flag 置起后各线程要走到下一个 RHO_POLL_BATCHES 的检查点才散场, 这段
-//   窗口里还会再冒出一批命中, 且期望值随 states (= 线程数 x W) 线性涨 (口径: 每
-//   walker 每个 poll 间隔走 RHO_POLL_BATCHES 步):
-//     W=4   47,104 states   P=2^18 期望  2.9 条 /  P=2^12 期望 0.045 条
-//     W=32 376,832 states   P=2^18 期望 23.0 条 /  P=2^12 期望 0.36 条
-//   P=2^18 时 20 档余量已经不够 (0.13/轮必崩), 所以当时把 edge_pool_size 加到 234;
-//   现在 P=2^12, 20 档早就够了 —— 但余量留着不吃亏 (只占 11 KB), 见 edge_window_slack。
+// 生产路要的是"整卡每秒产出多少条 40 位 DP", 正比于总吞吐, 所以往大取;
+// edge 路要的是**把手上这批活槽尽快走完**, 产出量被活槽数卡死 —— 一个活槽命中一次
+// 32 位 DP 就产一条可追溯的边, 随即被换成随机起点退休, 所以剩余边数恒等于活槽数,
+// 而活槽是**不可再生的稀缺资源** (库里的起点已经全部派发完毕, 不再发放)。于是产出
+// **速率** = 活槽数 x 每 walker 步速 / 2^32, 与整卡吞吐无关 ⇒ 要看的是**每 walker
+// 步速**那一列, 往小取。实测 (2026-11-02, 生产几何 92x128; 每 walker 步速 = 吞吐 / (11776 x W)):
+//     W=32  492.4M pts/s -> 1,306 步/s/walker
+//     W=24  481.0M pts/s -> 1,702 步/s/walker   (+30%)
+// 降低 W 腾出的寄存器让单 walker 推进更快, 于是 W=24 让活槽排干快约 30%; 代价是
+// 整卡吞吐 -2.3%, 只影响空槽上判出来的 40 位档案 (那一路本来就极稀)。
+//
+// ==== 2026-12-02 改为 24: 前提是状态文件已经过整理 ====
+// 硬约束是**活槽数必须放得进 threads x W 个槽位** (loadRhoState 只读前 total_points
+// 条, 多出来的活槽会被**静默**丢弃 —— 没有报错, 只是那些槽的边再也产不出来)。
+// 此前一直是 32, 因为实测 Dp32EdgeState.txt (W=32, 376,832 槽) 里活槽 362,831 个,
+// 而 W=24 只有 282,624 个槽 ⇒ 会有 80,207 个活槽连同各自出边一起丢掉, 且那份库起点
+// 再也不发。
+// 2026-12-02 起用 D:\test_EC\edge_compact.ps1 做整理: 把活槽全部搬到前部、空槽全部
+// 搬到后部 (纯字节搬运 —— 不删、不改、不排序, 保留全部 376,832 条), 于是只要
+//     活槽数 <= 282,624
+// 就能安全降到 24。
+// ⚠⚠ **跑这个新 exe 之前必须先跑那个脚本** (它自己会拒绝在有进程在跑时动手), 否则
+//   盘上仍是"活槽散布在 376,832 槽里"的旧形状, 第 282,624 条之后的活槽会被全部丢掉,
+//   而且事后无法恢复 —— 状态文件是活槽的唯一凭据 (库已不再发放起点)。
 //
 // 其余联动项 (都已核对过, 不需要跟着改):
 //   · dp_buffer_size (110) 是**生产路**的槽位数, 同时决定 RhoStates_reserve 常量内存
@@ -1272,12 +1295,9 @@ constexpr int RHO_GPU_WALKERS = 24;
 //   · total_points = threads x W 由 rho_play_impl 按 EDGE 分档算出并传进来,
 //     dp32_edge_session 用同一个常量, 两处一致。
 //   · kRhoState2FrontRecords 与 rewalk 探针用的是 RHO_GPU_WALKERS (生产路), 不受影响。
-//
-// ⚠ **W 不能再往下调**: 库里的起点已经全部派发完毕, 活槽数量是硬约束 ——
-//   实测 Dp32EdgeState.txt (W=32, 376,832 槽) 里还有 362,831 个活槽。降到 W=24
-//   只有 282,624 个槽, 会有 80,207 个活槽连同它们各自的出边一起被丢掉 (而且那份
-//   库起点再也不会被派发)。所以 "零丢失" 的前提就是保持 32。
-constexpr int RHO_EDGE_WALKERS = 32;
+//   · edge_pool_size / edge_max_edges 跟着 dp_buffer_size / dp_buffer_limit 走 (两条路
+//     共用一套口径), 断流窗口期望 λ 正比于 states —— W=24 时 0.27 条, 比 W=32 的 0.36 更宽。
+constexpr int RHO_EDGE_WALKERS = 24;
 
 // 生产几何的每 SM warp 数 —— 单线程速度与总吞吐的**权衡档位**, 不是极值:
 // 8 -> 12 这一步总吞吐 +22% 而每线程 -19%, 已经换不过来; 单看总吞吐 24 才是极值,
@@ -1335,10 +1355,9 @@ constexpr int RHO_PROD_WARPS_PER_SM = 8;
 //              RHO_ROUND_BATCHES_PROD = 2^21 步) 每轮期望 ~1.6 条
 //              (原档 2^24 步时是 ~12 条; 一轮短了 8 倍, 单轮条数同比例下降);
 //              edge 路断流窗口 (RHO_POLL_BATCHES) 期望
-//              3 x states x 2^12 / 2^40 ~= 0.003 条 (上限与余量按 32 位那条算,
-//              见 edge_window_slack)。
+//              3 x states x 2^12 / 2^40 ~= 0.003 条。
 //   32 位边表: 1 x 2^-32 每步, **只由活槽的 p 自己产生** (βp / β²p 不写边),
-//              edge 路每轮上限 90 条、断流窗口期望 ~0.36 条 (见 edge_window_slack)。
+//              edge 路每轮上限 100 条、断流窗口期望 ~0.27 条。
 //
 // ⚠ 32 位判据 (distinguishable32) 在 edge 路上**只判 p 自己** (要的是"从库起点
 //   走出来的下一条边", βp / β²p 不在那条链上); 生产路仍按同一规则判三个代表。
@@ -1679,10 +1698,9 @@ __device__ RhoPoint_dev* RhoStates_dev = nullptr;
 // ⚠ 边表只收"槽位活着 + p 自己命中 32 位"那一类记录 —— 那正是一次换起点。
 //   βp / β²p 与空槽上的命中都不进边表 (改判 40 位进 40 位档案), 所以记录条数
 //   与池位消费量基本同量级, 但两者仍各数各的. 见 reset_start_point.。
-// ⚠ 缓冲容量与池容量**必须相等** (同一个下标两用), 但**不再等于 dp_buffer_size**:
-//    生产路的 110 是按 40 位判据 (3 个代表合计的窗口期望 0.27 条) 定的; 32 位边只有
-//    1 份判据但宽 8 位, 窗口期望 23.0 条 = 40 位那 0.27 条的 85 倍, 两边合不了一个数。
-//    解耦之后 edge 有自己的 edge_pool_size, 见下面那段。
+// ⚠ 缓冲容量与池容量**必须相等** (同一个下标两用)。2026-12-02 起两条路统一成
+//   dp_buffer_size (110) + 写限 dp_buffer_limit (100), 于是 edge 也有了独立的
+//   edge_pool_size / edge_max_edges 两个名字 (值分别等于上面两个), 见下面那段。
 struct EdgeBuffer {
     uint64_t d;      // 终点 (32 位 DP 索引)
     SecPair sp;      // 终点 (m, n), 与 DpBuffer 同构, 沿用 transfer 口径
@@ -1699,28 +1717,30 @@ static_assert(sizeof(EdgeBuffer) == 80, "EdgeBuffer layout changed");
 // 停机条件由主机按"还有没有活槽"判, 不看命中数。
 static constexpr uint64_t EDGE_SRC_NONE = (uint64_t)-1;
 
-// 每轮最多收这么多条边 (与生产路的 dp_buffer_size - 20 同一个数, 纯巧合: 它只是
-// "一轮落一批"的量级选择)。断流窗口的余量不在这里, 在 edge_window_slack。
-constexpr unsigned int edge_max_edges = dp_buffer_size - 20;   // = 90
+// 每轮最多收这么多条边 —— 直接沿用两条路共用的写限, 不再各算各的。
+constexpr unsigned int edge_max_edges = dp_buffer_limit;   // = 100
 
-// 断流窗口余量 (档数)。窗口 = break_flag 置起到各线程走到下一个检查点, 这段里还会
-// 再冒出一批命中。边现在只由"活槽上的 p 自己命中 32 位"产生, 每步一份:
-//   期望 λ = states x RHO_POLL_BATCHES / 2^32,  states = 92 x 128 x RHO_EDGE_WALKERS
-//   P=2^18 (旧): 376,832 x 262,144 / 2^32 = 23.0 条  ← 这个 144 就是按它定的
-//   P=2^12 (今): 376,832 x   4,096 / 2^32 =  0.36 条
-// 越界 = 这 0.36 条里冒到第 slack+1 条以上 (第 90 条之后又写满 slack+1 格):
-//   slack  20 -> 已经远远够用 (P=2^18 时是 6e-12/轮, 现在更小)
-//   slack 144 -> 远小于 1e-30/轮
-// ⚠ 轮询改成 2^12 之后这个余量已经**过剩**, 但它同时当着"起点池容量 - 写限",
-//   改小收益为零 (省 11 KB), 改大要重算, 所以保留原值不动。
-// 代价只有内存: 234 x 80 B 的边缓冲 + 234 x 144 B 的起点池 ≈ 52 KB, 可忽略。
-constexpr unsigned int edge_window_slack = 144;
-
-// 起点池 / 边缓冲容量。两者都用记录下标寻址前 max_size 格, 越界靠 slack 接住,
-// 所以容量必须相等且 >= edge_max_edges + slack。
-constexpr size_t edge_pool_size = (size_t)edge_max_edges + edge_window_slack;   // = 234
-static_assert(edge_pool_size > edge_max_edges, "edge pool capacity must exceed per-round write limit");
-static_assert(edge_pool_size < 4096, "edge pool capacity suspiciously large: check edge_window_slack");
+// 起点池 / 边缓冲容量 = dp_buffer_size。
+//
+// 两个数组的**下标含义不同**, 容量相同不等于把同一件事数了两遍:
+//   edge_device_buffer[index]  index = 边记录下标 (edge_buffer_count)
+//                              -> 上限 edge_max_edges (100), 越出的一点靠 110-100 的余量
+//   edge_starts_dev[pi]        pi    = **换起点次数** (edge_reset_count)
+//                              = 边数 + 空槽上 p 自己命中 40 位的次数
+//                                (βp / β²p 只进 40 位档案, **不换起点**, 不消费池位)
+//
+// 池位下标会不会撞上容量, 只看**一轮之内**这两者之和 —— edge_reset_count 每轮都由
+// EdgeManager::save_edges 清零, 从不跨轮累积。一轮的长度被两个上限夹住:
+//   · 边攒到 100 条 -> 置 break_flag;
+//   · RHO_ROUND_BATCHES_EDGE = 2^24 批 -> 无条件返回 (一条边都没攒够也会返回)。
+// 所以每轮批数 B <= 2^24, 空槽那部分的上界 = (total_points - live) x B / 2^40
+// <= 282,624 / 2^16 = 4.31 档 (与 live 无关, 因为 B 有上限); 边数在 live > 25,600 时
+// 被 100 卡住, 更小时等于 live/256。两者之和的最大值落在 live = 25,600 附近:
+//   100 + 100 x (282,624 - 25,600) / (256 x 25,600) = 100 + 3.92 = 103.9 档。
+// ⇒ 池位消耗量 <= ~104 < 110, 余量 6 档。断流窗口里那几条 (期望 0.003 条) 也落在
+//   这 6 档里, 不需要再单独留 slack —— 所以原来那个 144 档的 edge_window_slack 已删。
+constexpr size_t edge_pool_size = dp_buffer_size;   // = 110
+static_assert(edge_pool_size > edge_max_edges, "pool capacity must leave room for the break window");
 
 __device__ EdgeBuffer* edge_device_buffer = nullptr;
 __device__ unsigned int edge_buffer_count = 0;
@@ -1781,15 +1801,10 @@ __device__ void add_dp_to_buffer(uint64_t d, const RhoPoint_dev& r,
     unsigned int* counter = EDGE ? &edge_buffer_count : &dp_buffer_count;
     unsigned int index = atomicAdd(counter, 1);
 
-    // 调用方保证不越界 —— 缓冲容量与余量两边**各算各的**, 不要照抄:
-    //   生产 (EDGE=false): 容量 dp_buffer_size (110), 上限 dp_buffer_size - 20 (90),
-    //                      余量 20 档; 40 位判据 x3 代表后窗口期望 0.27 条。
-    //   漫游 (EDGE=true) : 容量 edge_pool_size (234), 上限 edge_max_edges (90),
-    //                      余量 edge_window_slack (144 档); 32 位边只剩
-    //                      "活槽的 p 自己命中"这一种, 期望 23 条 -> 144 档绰绰有余。
-    //   index 由 atomicAdd 取, 可以越过 max_size (break_flag 要等内核走到下一个
-    //   RHO_POLL_BATCHES 检查点才被看到), 越出的那些就是靠上面的余量接住的;
-    //   越出余量 = 越界写。
+    // 调用方保证不越界: 两条路的 max_size 都是共用的 dp_buffer_limit (edge 路的
+    // edge_max_edges 就是它), 缓冲容量都是 dp_buffer_size, 差的 10 档接住断流窗口。
+    // index 由 atomicAdd 取, 可以越过 max_size (break_flag 要等内核走到下一个
+    // RHO_POLL_BATCHES 检查点才被看到), 越出的那些就是靠那 10 档接住的; 越出 = 越界写。
     buffer[index].d = d;
     transfer(buffer[index].sp.m , (const unsigned char*)&r.m);
     transfer(buffer[index].sp.n, (const unsigned char*)&r.n);
@@ -2176,12 +2191,12 @@ __global__ void __launch_bounds__(128, 3) rho_w()
                 if (dp40[1]) {
                     count_dp++;
                     add_dp_to_buffer(dp40[1], glv_scale_point(s[k], 1),
-                                     dp_device_buffer, dp_buffer_size - 20);
+                                     dp_device_buffer, dp_buffer_limit);
                 }
                 if (dp40[2]) {
                     count_dp++;
                     add_dp_to_buffer(dp40[2], glv_scale_point(s[k], 2),
-                                     dp_device_buffer, dp_buffer_size - 20);
+                                     dp_device_buffer, dp_buffer_limit);
                 }
 
                 // p 自己。⚠ 只有命中时才需要知道"这一槽还握着库起点吗":
@@ -2204,7 +2219,7 @@ __global__ void __launch_bounds__(128, 3) rho_w()
                         // **也换起点** (换成池里的下一份)。道理与活槽一致: 命中就换,
                         // 否则空槽 walker 会一直沿同一条轨迹跑到断流才换。
                         count_dp++;
-                        add_dp_to_buffer(dp40[0], s[k], dp_device_buffer, dp_buffer_size - 20);
+                        add_dp_to_buffer(dp40[0], s[k], dp_device_buffer, dp_buffer_limit);
                         reset_start_point<true>(s[k], slot);
                     }
                 }
@@ -2216,16 +2231,16 @@ __global__ void __launch_bounds__(128, 3) rho_w()
                 if (dp40[1]) {
                     count_dp++;
                     add_dp_to_buffer(dp40[1], glv_scale_point(s[k], 1),
-                                     dp_device_buffer, dp_buffer_size - 20);
+                                     dp_device_buffer, dp_buffer_limit);
                 }
                 if (dp40[2]) {
                     count_dp++;
                     add_dp_to_buffer(dp40[2], glv_scale_point(s[k], 2),
-                                     dp_device_buffer, dp_buffer_size - 20);
+                                     dp_device_buffer, dp_buffer_limit);
                 }
                 if (dp40[0]) {
                     count_dp++;
-                    add_dp_to_buffer(dp40[0], s[k], dp_device_buffer, dp_buffer_size - 20);
+                    add_dp_to_buffer(dp40[0], s[k], dp_device_buffer, dp_buffer_limit);
                     reset_start_point(s[k]);
                 }
             }
@@ -2906,13 +2921,17 @@ void init_RhoStates_test(int total_points)
 //   edge_starts_dev[edge_pool_size] 起点池: 空槽要换起点时从这儿取 (现在全是随机点)
 //   edge_starts_src_dev[edge_pool_size]  池位 -> 库索引 (现在恒为 EDGE_SRC_NONE,
 //                                   即换了起点之后那槽就变成空槽)
-//   edge_device_buffer[edge_pool_size]   本轮的边 (容量 234, 每轮上限 90 = edge_max_edges,
-//                                   差的 144 档是断流窗口余量, 推导见 edge_window_slack)
+//   edge_device_buffer[edge_pool_size]   本轮的边 (容量 110 = dp_buffer_size, 每轮上限
+//                                   100 = edge_max_edges, 差的 10 档是断流窗口余量)
 //
-// 状态文件规模随 W 线性涨 (edge 路 W=32 时 376,832 条 = 1,507,328 行 / ~102 MB), 每轮整份重写,
-// 所以这里必须走 save_RhoStates_dev (并行格式化 + 大块 write, 实测 ~1.2 s);
+// 状态文件规模随 W 线性涨 (edge 路 W=24 时 total_points = 282,624 条 = 1,130,496 行),
+// 每轮整份重写 —— 所以这里必须走 save_RhoStates_dev (并行格式化 + 大块 write,
+// 实测 ~1.2 s);
 // 老的 saveRhoState 每行一次 std::endl 刷新 + 先把旧文件整个读进 vector<string>,
 // 同一份数据要 ~8-10 s, 还额外吃 150 MB 堆。
+// ⚠ 2026-12-02 压缩过状态文件之后, 盘上仍有 376,832 条 (多出的 94,208 条全是空槽,
+//   留作以后回 W=32 的余地)。save_RhoStates_dev 会把超出 num 的那部分当 tail 原样重写
+//   (并把 \n 补回 \r\n), 所以文件**不会**被截到 282,624 条, 每轮仍写 ~107 MB。
 //
 // 停机: 所有槽都退役 (alive == 0)。
 static void dp32_edge_session(int gridSize, int blockSize, int total_points)
@@ -2946,15 +2965,15 @@ static void dp32_edge_session(int gridSize, int blockSize, int total_points)
     EdgeManager edge_manager(edge_pool_size);
     // 40 位 DP 档案的缓冲。**与 EdgeManager 并行工作** —— 两者是完全独立的两套:
     //   边缓冲   edge_device_buffer + edge_buffer_count + edge_reset_count
-    //            上限 edge_max_edges (90), 容量 edge_pool_size (234)
+    //            上限 edge_max_edges (100), 容量 edge_pool_size (110)
     //   档案缓冲 dp_device_buffer   + dp_buffer_count   + dp_reset_count
-    //            上限 dp_buffer_size - 20 (90), 容量 dp_buffer_size (110)
+    //            上限 dp_buffer_limit (100), 容量 dp_buffer_size (110)
     // 两个 atomicAdd 计数器、两份设备内存、两个输出文件 (Dp32Edge.txt /
     // DistinguishablePoints.txt) 都不相交; 唯一的共享是 **break_flag** —— 任一侧
     // 写满自己的上限就把本轮标记为收工, 内核在下一个 poll 检查点返回。这是想要的
     // 语义 (哪一类缓冲先满都该落盘), 且两侧余量都远大于断流窗口的命中量:
-    //   边 states x P / 2^32 (W=32, P=2^12: 0.36 条/窗口),
-    //   档案 3 x states x P / 2^40 (W=32, P=2^12: 0.004 条/窗口)。
+    //   边 states x P / 2^32 (W=24, P=2^12: 0.27 条/窗口),
+    //   档案 3 x states x P / 2^40 (W=24, P=2^12: 0.003 条/窗口)。
     // 起点漫游路判 40 位的只有"追不到来源"的那几个点 (beta*p / beta^2*p / 空槽上的 p),
     // 所以档案池基本恒空; 但它必须**真实存在** —— 内核里 dp_device_buffer 为 nullptr
     // 时一命中就是空指针写。
@@ -3061,15 +3080,15 @@ static void dp32_edge_session(int gridSize, int blockSize, int total_points)
         accum_round_rate("dp32edge", secs, batches, total_points, W, gridSize, blockSize, edges);
 
         // 状态落盘: 文本 4 行/条, "x / m / n / 起点索引" (与 RhoState 格式逐字一致)。
-        // 走 save_RhoStates_dev (并行格式化 + 大块 write): W=32 时是 376,832 条 /
-        // 1,507,328 行 / ~102 MB, 每轮都要整份重写; saveRhoState 那套 (每行 endl 刷新 +
+        // 走 save_RhoStates_dev (并行格式化 + 大块 write): W=24 时前段 282,624 条 /
+        // 1,130,496 行, 每轮都要整份重写; saveRhoState 那套 (每行 endl 刷新 +
         // 先读旧文件进 vector<string>) 要 8-10 s 并额外吃 150 MB 堆, 这里 ~1.2 s。
         // 语义逐字一致 (times 那一列写 src_host[i] —— 起点索引, 不是步数)。
         // 状态点本身由 save_RhoStates_dev 自己回读 states_dev, 这里不用先下载。
         CHECK_CUDA(cudaMemcpy(src_host.data(), src_dev,
                               total_points * sizeof(uint64_t), cudaMemcpyDeviceToHost));
         // 活槽数直接数回读的 src_host。回读是权威值, 而且是 O(n), 比"用边数做减法"
-        // 便宜也可靠 (n = 376,832, 与旁边的状态转换同一个量级)。
+        // 便宜也可靠 (n = total_points, 与旁边的状态转换同一个量级)。
         // 注: 边表现在只记"槽位活着 + p 自己命中 32 位"的那一种, 一条边确实对应一次
         // 换起点; 但仍不用减法 —— 空槽的 40 位命中也换起点 (只是不进边表),
         // 而且换起点的池位是原子领取的, 回读最稳。

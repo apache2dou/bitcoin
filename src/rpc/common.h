@@ -166,9 +166,11 @@ void wait_while_paused();
 void rho_play();
 // 定义在 rpc/cuda.cu (BUILD_BITCOIN_CUDA) 或 rpc/cuda_stub.cpp:
 // 32 位 DP 起点漫游。与 rho_play 跑同一个核 rho_w<W,EDGE>、同一份 fun_add_w /
-// add_dp_to_buffer / reset_start_point, 区别只有编译期那一档: 判据换成 32 位, 命中后
-// 换的是"下一个起点"(取自 DpSource32all.bin) 而不是预备队, 每条边走出来的 (起点
-// 索引, 终点索引, m, n) 追加到 Dp32Edge.txt, 状态落 Dp32EdgeState.txt (文本)。
+// add_dp_to_buffer / reset_start_point, 区别只有编译期那一档: 判据换成 32 位,
+// 命中后换的是**随机起点**(不再是库里的下一个起点 —— 库已发放完毕, 也不依赖
+// DpSource32all.bin), 所以活槽命中一次就退休、活槽数单调下降, 到 0 即收工。
+// 每条可追溯的边 (起点索引 终点索引 m n) 追加到 Dp32Edge.txt, 状态落
+// Dp32EdgeState.txt (文本)。每线程 walker 数 = RHO_EDGE_WALKERS。
 void dp32_edge_play();
 void validate_test();
 void perf_test();
@@ -312,6 +314,13 @@ constexpr uint32_t    DP32_VERSION       = 1;
 //                     单调下降, 到 0 即收工。
 //                     ⚠ 因此这份状态文件是**唯一**的活槽凭据 (库已不再发放起点, 丢了
 //                     就没处再补)。备份/保住它比以往更重要。
+//                     ⚠ 2026-12-02 压过一次: 用 D:\test_EC\edge_compact.ps1 把活槽全部
+//                     搬到前部 (纯字节搬运, 不删不改不排序), 好让 RHO_EDGE_WALKERS
+//                     从 32 降到 24 而不丢活槽。文件**仍保留 376,832 条** (多出的全是
+//                     空槽, 留作以后回 W=32 的余地), 而 W=24 时只读/只走前 282,624 条
+//                     —— loadRhoState 读到 total_points 为止, 超出部分不参与运算但
+//                     每轮落盘时会被当 tail 原样重写, 所以文件条数不会变。
+//                     ⇒ 看"活槽还剩多少"时只数前 282,624 条; 后面的必然全是空槽。
 // 起点索引的哨兵值 EDGE_SRC_NONE 见 cuda.cu。
 constexpr const char* DP32_EDGE_NAME       = "Dp32Edge.txt";
 constexpr const char* DP32_EDGE_STATE_NAME = "Dp32EdgeState.txt";

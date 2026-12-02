@@ -1149,12 +1149,11 @@ void rho_affine_prepare()
 // **以前**被征调用掉的。1 类是唯一"整窗换新"的来源, 但它的来源是随机数, 没有可浪费
 // 的库存。
 //
-// 池子大小是 dp_buffer_size, 而 reset_start_point 取用的池位下标不止到 max_size - 1
-// (max_size = dp_buffer_size - 20, 见 cuda.cu 的 edge_pool_size 那段):
-// 池位消费量 (dp_reset_count) 的上界是记录条数, 而记录是**先写入再判 break** 的,
-// 所以下标还会往上走一点 —— 同一批里每线程 W 个 walker 最多各命中一次, 而
-// break_flag 要等各线程轮询到才生效 (轮询间隔 RHO_POLL_BATCHES 批), 超出的量都是个
-// 位数 (期望 ~3 条), 数组比 max_size 多留的 20 项就是给这段的。
+// 池子大小是 dp_buffer_size, 而 reset_start_point 取用的池位下标不等同于记录下标:
+// 池位消费量 (dp_reset_count) = 记录条数里"p 自己命中"的那一部分, 加上断流窗口里
+// 多冒出来的几条 —— 记录是**先写入再判 break** 的, 而 break_flag 要等各线程轮到
+// RHO_POLL_BATCHES 批的检查点才生效, 所以下标会比写限 (dp_buffer_limit) 多走一点。
+// 那一点的上界就是容量比写限多留的那 10 档 (数组比 max_size 多留的 10 项就是给这段的)。
 // ===========================================================================
 
 // 名字给日志用。cuda.cu 的 validate_test 也要打它, 所以不 static。
